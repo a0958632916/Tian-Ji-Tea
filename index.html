@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>甜記茶業 - 管理系統</title>
+    <!-- 載入必要套件 -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap');
+        body { font-family: 'Noto Sans TC', sans-serif; -webkit-tap-highlight-color: transparent; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    </style>
+</head>
+<body class="bg-[#F8F9F4]">
+    <div id="root"></div>
+
+    <!-- 將 Firebase 模組掛載到 window 全域對象 -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-app.js";
+        import { getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.1.0/firebase-auth.js";
+
+        window.FB = {
+            initializeApp, getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs,
+            getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken
+        };
+    </script>
+
+    <script type="text/babel">
+        // 等待 Firebase 與 Lucide 模組載入
+        const checkReady = setInterval(() => {
+            if (window.FB && window.lucide) {
+                clearInterval(checkReady);
+                initApp();
+            }
+        }, 100);
+
+        function initApp() {
+            const { 
+                initializeApp, getFirestore, collection, doc, onSnapshot, addDoc, updateDoc, deleteDoc, getDocs,
+                getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken 
+            } = window.FB;
+
+            const firebaseConfig = JSON.parse(__firebase_config);
+            const appId = typeof __app_id !== 'undefined' ? __app_id : 'tea-pro-final';
+
+            const app = initializeApp(firebaseConfig);
+            const auth = getAuth(app);
+            const db = getFirestore(app);
+
+            const { useState, useEffect, useMemo, useCallback } = React;
+            
+            // 從 lucide 物件中提取圖示元件
+            const { 
+                Search, Plus, Edit3, Trash2, X, DownloadCloud, PlusCircle, Loader2, RefreshCw, CreditCard 
+            } = lucide;
+
+            const App = () => {
+                const [user, setUser] = useState(null);
+                const [rawRecords, setRawRecords] = useState([]);
+                const [deletedIds, setDeletedIds] = useState(new Set());
+                const [selectedYear, setSelectedYear] = useState(new Date().getFullYear().toString());
+                const [searchTerm, setSearchTerm] = useState('');
+                const [expandedId, setExpandedId] = useState(null);
+                const [isModalOpen, setIsModalOpen] = useState(false);
+                const [editingId, setEditingId] = useState(null);
+                const [loading, setLoading] = useState(true);
+                const [isSaving, setIsSaving] = useState(false);
+                const [isRefreshing, setIsRefreshing] = useState(false);
+
+                const today = new Date().toISOString().split('T')[0];
+                const initialForm = {
+                    date: today, customerInfo: '', bankAccount: '', rawId: '', sellId: '',
+                    buyPrice: '', sellPrice: '', quantity: '', isPaid: false, payMethod: '轉帳',
+                    note: '', giftBoxes: []
+                };
+                const [formData, setFormData] = useState(initialForm);
+
+                useEffect(() => {
+                    const initAuth = async () => {
+                        try {
+                            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                                await signInWithCustomToken(auth, __initial_auth_token);
+                            } else {
+                                await signInAnonymously(auth);
+                            }
+                        } catch (err) {
+                            console.error("Auth error:", err);
+                        }
+                    };
+                    initAuth();
+                    const unsubscribe = onAuthStateChanged(auth, u => { 
+                        setUser(u); 
+                        if(!u) setLoading(false); 
+                    });
+                    return () => unsubscribe();
+                }, []);
+
+                const fetchRecords = useCallback(async () => {
+                    if (!auth.currentUser) return;
+                    setIsRefreshing(true);
+                    try {
+                        const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'records');
+                        const snapshot = await getDocs(colRef);
+                        setRawRecords(snapshot.docs.map(d => ({ ...d.data(), id: d.id })));
+                    } catch (err) {
+                        console.error("Fetch error:", err);
+                    }
+                    setLoading(false);
+                    setIsRefreshing(false);
+                }, [user, appId]);
+
+                useEffect(() => {
+                    if (user) {
+                        fetchRecords();
+                        const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'records');
+                        const unsubscribe = onSnapshot(colRef, s => {
+                            setRawRecords(s.docs.map(d => ({ ...d.data(), id: d.id })));
+                        }, (err) => console.error(err));
+                        return () => unsubscribe();
+                    }
+                }, [user, appId, fetchRecords]);
+
+                const records = useMemo(() => rawRecords.filter(r => !deletedIds.has(r.id)), [rawRecords, deletedIds]);
+
+                const handleDelete = async (e, id) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (!window.confirm("確定要永久刪除這筆紀錄嗎？")) return;
+                    
+                    setDeletedIds(prev => {
+                        const next = new Set(prev);
+                        next.add(id);
+                        return next;
+                    });
+                    try {
+                        await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'records', id));
+                    } catch (err) {
+                        console.error("Delete error:", err);
+                        setDeletedIds(prev => { 
+                            const n = new Set(prev); 
+                            n.delete(id); 
+                            return n; 
+                        });
+                    }
+                };
+
+                const handleSave = async (e) => {
+                    e.preventDefault();
+                    setIsSaving(true);
+                    try {
+                        const payload = { ...formData, year: formData.date.split('-')[0], updatedAt: Date.now() };
+                        const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'records');
+                        if (editingId) {
+                            await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'records', editingId), payload);
+                        } else {
+                            await addDoc(colRef, { ...payload, createdAt: Date.now() });
+                        }
+                        setIsModalOpen(false);
+                        setEditingId(null);
+                        setFormData(initialForm);
+                    } catch (err) {
+                        console.error("Save error:", err);
+                    }
+                    setIsSaving(false);
+                };
+
+                const filteredRecords = useMemo(() => {
+                    return records
+                        .filter(r => r.year === selectedYear)
+                        .filter(r => (r.customerInfo || "").includes(searchTerm) || (r.sellId || "").includes(searchTerm))
+                        .sort((a, b) => b.date.localeCompare(a.date));
+                }, [records, selectedYear, searchTerm]);
+
+                if (loading) return (
+                    <div className="h-screen flex flex-col items-center justify-center font-bold text-emerald-800">
+                        <Loader2 className="animate-spin mb-2" size={32} />
+                        載入中...
+                    </div>
+                );
+
+                return (
+                    <div className="max-w-xl mx-auto min-h-screen pb-10">
+                        <nav className="sticky top-0 z-40 bg-white/80 backdrop-blur-md p-4 flex justify-between items-center border-b">
+                            <div className="flex items-center gap-3">
+                                <button onClick={fetchRecords} className="p-2 bg-emerald-50 text-emerald-600 rounded-lg">
+                                    <RefreshCw size={20} className={isRefreshing ? 'animate-spin' : ''}/>
+                                </button>
+                                <h1 className="font-black text-xl text-emerald-950">甜記茶業</h1>
+                            </div>
+                            <button onClick={() => { setFormData(initialForm); setIsModalOpen(true); }} className="bg-emerald-800 text-white px-4 py-2 rounded-xl font-bold flex items-center gap-2">
+                                <Plus size={18}/> 新增
+                            </button>
+                        </nav>
+
+                        <div className="p-4 flex gap-2 overflow-x-auto no-scrollbar">
+                            {['2024', '2025', '2026'].map(y => (
+                                <button key={y} onClick={() => setSelectedYear(y)} className={`px-5 py-2 rounded-xl font-bold text-sm whitespace-nowrap ${selectedYear === y ? 'bg-emerald-800 text-white' : 'bg-white border'}`}>{y}年</button>
+                            ))}
+                        </div>
+
+                        <div className="px-4 mb-4">
+                            <div className="bg-white p-3 rounded-2xl border flex items-center">
+                                <Search size={18} className="text-slate-300 mr-2" />
+                                <input className="w-full outline-none font-bold" placeholder="搜尋客戶或編號..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+                            </div>
+                        </div>
+
+                        <div className="px-4 space-y-3">
+                            {filteredRecords.map(r => (
+                                <div key={r.id} className="bg-white rounded-3xl border shadow-sm overflow-hidden">
+                                    <div onClick={() => setExpandedId(expandedId === r.id ? null : r.id)} className="p-4 flex justify-between items-center cursor-pointer active:bg-slate-50">
+                                        <div className="flex items-center gap-3">
+                                            <div className="w-10 h-10 bg-emerald-50 rounded-xl flex items-center justify-center text-emerald-800 font-black">{r.date.split('-')[2]}</div>
+                                            <div>
+                                                <div className="font-black">{r.customerInfo.split('\n')[0] || "未具名"}</div>
+                                                <div className="text-[10px] text-slate-400 font-bold">{r.date} #{r.sellId}</div>
+                                            </div>
+                                        </div>
+                                        <div className="flex items-center gap-2">
+                                            <span className={`text-[10px] font-bold px-2 py-1 rounded-lg ${r.isPaid ? 'bg-blue-600 text-white' : 'bg-rose-50 text-rose-500 border'}`}>
+                                                {r.isPaid ? r.payMethod : '未收'}
+                                            </span>
+                                            <button onClick={(e) => handleDelete(e, r.id)} className="p-2 text-rose-300 hover:text-rose-600 transition-colors">
+                                                <Trash2 size={20}/>
+                                            </button>
+                                        </div>
+                                    </div>
+                                    {expandedId === r.id && (
+                                        <div className="p-4 border-t bg-slate-50 space-y-4">
+                                            <pre className="text-xs font-bold whitespace-pre-wrap font-sans">{r.customerInfo}</pre>
+                                            <div className="grid grid-cols-2 gap-2 text-[11px] font-bold">
+                                                <div className="bg-white p-3 rounded-xl border">進價: ${r.buyPrice} | 斤量: {r.quantity}</div>
+                                                <div className="bg-white p-3 rounded-xl border">售價: ${r.sellPrice}</div>
+                                            </div>
+                                            <button onClick={() => { setFormData(r); setEditingId(r.id); setIsModalOpen(true); }} className="w-full py-3 bg-slate-900 text-white rounded-xl font-bold text-sm">
+                                                <Edit3 size={14} className="inline mr-1" />
+                                                編輯資料
+                                            </button>
+                                        </div>
+                                    )}
+                                </div>
+                            ))}
+                        </div>
+
+                        {isModalOpen && (
+                            <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center p-4">
+                                <div className="bg-white w-full max-w-md rounded-t-[32px] sm:rounded-[32px] p-6 max-h-[90vh] overflow-y-auto">
+                                    <div className="flex justify-between items-center mb-6">
+                                        <h2 className="text-xl font-black">編輯交易紀錄</h2>
+                                        <button onClick={() => setIsModalOpen(false)}><X/></button>
+                                    </div>
+                                    <form onSubmit={handleSave} className="space-y-4">
+                                        <input type="date" className="w-full p-3 bg-slate-50 rounded-xl font-bold" value={formData.date} onChange={e => setFormData({...formData, date: e.target.value})} />
+                                        <textarea placeholder="客戶資料 (姓名/地址/電話)" className="w-full p-3 bg-slate-50 rounded-xl font-bold text-sm h-24" value={formData.customerInfo} onChange={e => setFormData({...formData, customerInfo: e.target.value})} />
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <input placeholder="進價/斤" className="p-3 bg-slate-50 rounded-xl font-bold" value={formData.buyPrice} onChange={e => setFormData({...formData, buyPrice: e.target.value})} />
+                                            <input placeholder="賣價/斤" className="p-3 bg-slate-50 rounded-xl font-bold" value={formData.sellPrice} onChange={e => setFormData({...formData, sellPrice: e.target.value})} />
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2">
+                                            <input placeholder="斤量" className="p-3 bg-slate-50 rounded-xl font-bold" value={formData.quantity} onChange={e => setFormData({...formData, quantity: e.target.value})} />
+                                            <input placeholder="銷售編號" className="p-3 bg-slate-50 rounded-xl font-bold" value={formData.sellId} onChange={e => setFormData({...formData, sellId: e.target.value})} />
+                                        </div>
+                                        <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl">
+                                            <label className="font-bold flex items-center gap-2 cursor-pointer">
+                                                <input type="checkbox" className="w-5 h-5" checked={formData.isPaid} onChange={e => setFormData({...formData, isPaid: e.target.checked})} /> 已收帳
+                                            </label>
+                                            <select className="bg-transparent font-bold outline-none cursor-pointer" value={formData.payMethod} onChange={e => setFormData({...formData, payMethod: e.target.value})}>
+                                                <option>轉帳</option><option>現金</option>
+                                            </select>
+                                        </div>
+                                        <button type="submit" disabled={isSaving} className="w-full py-4 bg-emerald-800 text-white rounded-2xl font-black text-lg flex justify-center items-center gap-2">
+                                            {isSaving ? <Loader2 className="animate-spin" /> : null}
+                                            {isSaving ? "儲存中..." : "確認儲存"}
+                                        </button>
+                                    </form>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                );
+            }
+
+            const root = ReactDOM.createRoot(document.getElementById('root'));
+            root.render(<App />);
+        }
+    </script>
+</body>
+</html>
